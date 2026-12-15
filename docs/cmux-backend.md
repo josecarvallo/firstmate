@@ -52,11 +52,11 @@ Verify setup by spawning a small task and confirming metadata contains `backend=
 
 `CMUX_WORKSPACE_ID` is the primary cmux runtime marker.
 `CMUX_SOCKET_PATH` is not sufficient because operators may set it outside cmux.
-Detection checks tmux first, then Herdr, then cmux, so a multiplexer nested inside cmux remains the active backend.
+[Backend selection order](configuration.md#backend-selection-order) owns marker precedence, so a multiplexer nested inside cmux remains the active backend.
 
 cmux's bundled Claude wrapper can remove every `CMUX_*` variable when its internal socket probe fails, including in Password mode.
 On macOS only, detection therefore falls back first to `__CFBundleIdentifier=com.cmuxterm.app`, then to process ancestry reaching the running cmux app.
-Those fallbacks are consulted only when neither tmux nor Herdr already won.
+Those fallbacks are consulted only when no higher-priority runtime marker already won.
 An environment-scrubbed or launchd-reparented process with no reliable marker is not auto-detected.
 
 Auto-detection selects only the backend.
@@ -90,7 +90,8 @@ Capture remains bounded and locally trimmed after `read-screen` becomes availabl
 `current_directory` follows a top-level shell `cd` but not the foreground subshell opened by `treehouse get`.
 Spawn-time worktree discovery sends begin and end markers around `pwd`, captures the marked block, and joins wrapped path lines.
 
-Literal send and Enter are separate calls.
+An ordinary metadata-routed `fm-send.sh` text steer becomes a durable steering-inbox record, and only its best-effort constant doorbell passes through cmux's submit machinery.
+On the typed plane, literal send and Enter are separate calls.
 Enter, Escape, and Ctrl-C are supported.
 The composer verifier is a thin adapter: it captures a bounded plain-text tail and hands it with cmux's capability facts to the fleet-wide classifier in `bin/fm-composer-lib.sh`, which owns every shape, including Claude's borderless `❯` row with its U+00A0 separator.
 `read-screen` is plain text with no cursor primitive, so the shared classifier degrades a glyph row carrying trailing text to `unknown` rather than misreading a harness's own idle suggestion as unsent input.

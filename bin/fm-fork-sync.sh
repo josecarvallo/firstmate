@@ -20,6 +20,9 @@
 # Remotes (standard fork-as-source convention):
 #   from = the ORIGINAL / feed   (default: config/fork-feed-source, then upstream)
 #   to   = the FORK / source-of-truth (default: config/fork-feed-target, then origin)
+# A home that keeps origin on the original and follows the fork through
+# config/self-update-source (docs/configuration.md) passes --from origin
+# --to <fork-remote>, or records those two names in the config files above.
 #
 # Usage:
 #   fm-fork-sync.sh [--from <remote>] [--to <remote>] [--branch <name>] [--apply]

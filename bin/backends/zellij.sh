@@ -408,7 +408,7 @@ fm_backend_zellij_target_ready() {  # <target> [expected-label]
 fm_backend_zellij_current_path() {  # <target> [expected-label]
   local target=$1 expected_label=${2:-} out line marker_begin="__FM_ZELLIJ_CWD_BEGIN__" marker_end="__FM_ZELLIJ_CWD_END__" in_block=0 chunk="" last=""
   fm_backend_zellij_target_ready "$target" "$expected_label" || return 0
-  fm_backend_zellij_send_text_line "$target" "printf '%s\n' '$marker_begin'; pwd; printf '%s\n' '$marker_end'" "$expected_label" || return 0
+  fm_backend_zellij_send_text_line "$target" "${SPAWN_SHELL_PREFIX-}printf '%s\n' '$marker_begin'; pwd; printf '%s\n' '$marker_end'" "$expected_label" || return 0
   sleep 0.3
   out=$(fm_backend_zellij_capture "$target" 200 "$expected_label") || return 0
   while IFS= read -r line; do
@@ -491,6 +491,14 @@ fm_backend_zellij_capture() {  # <target> <lines> [expected-label]
     out=$(fm_backend_zellij_cli "$FM_BACKEND_ZELLIJ_SESSION" action dump-screen --pane-id "$FM_BACKEND_ZELLIJ_PANE" --full 2>/dev/null) || return 1
   fi
   printf '%s' "$out" | tail -n "$lines"
+}
+
+# fm_backend_zellij_visible_capture: the visible viewport only. `dump-screen`
+# without --full is already viewport-bounded; this primitive keeps the dump
+# whole instead of trimming it to a caller's line bound.
+fm_backend_zellij_visible_capture() {  # <target> [expected-label]
+  fm_backend_zellij_target_ready "$1" "${2:-}" || return 1
+  fm_backend_zellij_cli "$FM_BACKEND_ZELLIJ_SESSION" action dump-screen --pane-id "$FM_BACKEND_ZELLIJ_PANE" 2>/dev/null
 }
 
 # --- zellij composer capture and capability primitives ----------------------

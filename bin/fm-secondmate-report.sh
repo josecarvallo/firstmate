@@ -7,147 +7,86 @@
 # status line that includes the same corr token is equally valid
 # (bin/fm-pending-reply-lib.sh).
 #
-# It also carries the OTHER direction, which has no corr id to correlate: an
-# escalation this secondmate RAISES itself. That line has no prior request by
-# contract, so it cannot use the correlated form above, and it must still reach
-# the parent's own log or the parent never learns the decision exists. In
-# --escalate mode this script resolves the parent escalation channel from this
-# home's own durable bindings (bin/fm-parent-channel-lib.sh) instead of trusting
-# a hand-typed path into another home, so the line this home OPENS and the line
-# that later CLOSES it provably address the same channel.
+# The write destination is mechanical: this helper never takes a status path.
+# It resolves the parent channel through fm_parent_channel_destination
+# (bin/fm-parent-channel-lib.sh): a local mate writes the parent home's
+# state/<id>.status, and a remote mate writes this home's
+# state/parent-replies.status. Call it from the secondmate home with FM_HOME
+# set to that home.
+#
+# The verb says the request was answered, not that the work behind it is
+# finished. With config/reply-child-state present in this home, --task <child>
+# names the child task the request concerns: the helper
+# reads that child's current state through bin/fm-crew-state.sh in this home and
+# appends it to the line as "child=<id> child-state=<verdict>", which the parent
+# records beside the request outcome (bin/fm-pending-reply-lib.sh). A child
+# that cannot be read has the verdict unknown. Without --task naming a plain
+# task id, the line carries no marker and the parent records unknown.
+# Without config/reply-child-state, the helper emits its original line with no child marker
+# and accepts only the original arguments. The parent opts in separately to
+# recording the result (docs/configuration.md).
 #
 # Usage:
-#   fm-secondmate-report.sh <status-file> <verb> <corr_id> <note...>
-#   fm-secondmate-report.sh --doc <status-file> <verb> <corr_id> <doc-path> <note...>
-#   fm-secondmate-report.sh --escalate <verb> [--key <slug>] <note...>
+#   fm-secondmate-report.sh [--task <child>] <verb> <corr_id> <note...>
+#   fm-secondmate-report.sh [--task <child>] --doc <verb> <corr_id> <doc-path> <note...>
 #
 # Examples:
-#   fm-secondmate-report.sh "$STATUS" done abcdef0123456789 "audit clean"
-#   fm-secondmate-report.sh --doc "$STATUS" done abcdef0123456789 data/x/report.md "see report"
-#   fm-secondmate-report.sh --escalate needs-decision --key money-risk "two findings look like real money leaving"
-#   fm-secondmate-report.sh --escalate resolved --key money-risk "captain scoped it to a separate scout"
-#
-# The status file must be the absolute parent route from the secondmate charter
-# (state/<id>.status under the PARENT home), never a path relative to this
-# secondmate home. Writing under the wrong home is detected as supporting
-# evidence by the parent pending-reply guard and does not acknowledge the
-# request. --escalate takes no status file at all, for exactly that reason.
-#
-# --escalate refuses rather than guessing: a home with no parent binding, an
-# unreadable binding, and a key in a reserved namespace whose owning library is
-# the only thing allowed to open or close it all fail loudly. An escalation is
-# routed through the channel owner's required write categories.
+#   fm-secondmate-report.sh done abcdef0123456789 "audit clean"
+#   fm-secondmate-report.sh --task repack-panels done abcdef0123456789 "spinner fix verified"
+#   fm-secondmate-report.sh --doc done abcdef0123456789 data/x/report.md "see report"
 set -eu
 
+CALLER_FM_HOME=${FM_HOME:-}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/fm-pending-reply-lib.sh
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 # shellcheck source=bin/fm-parent-channel-lib.sh
 . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
-# shellcheck source=bin/fm-line-cap-lib.sh
-. "$SCRIPT_DIR/fm-line-cap-lib.sh"
+
+CHILD_RESULTS=0
+TASK_USAGE=
+if fm_pending_reply_child_result_enabled "$CALLER_FM_HOME"; then
+  CHILD_RESULTS=1
+  TASK_USAGE='[--task <child>] '
+fi
 
 usage() {
-  cat <<'EOF' >&2
+  cat <<EOF >&2
 Usage:
-  fm-secondmate-report.sh <status-file> <verb> <corr_id> <note...>
-  fm-secondmate-report.sh --doc <status-file> <verb> <corr_id> <doc-path> <note...>
-  fm-secondmate-report.sh --escalate <verb> [--key <slug>] <note...>
+  fm-secondmate-report.sh ${TASK_USAGE}<verb> <corr_id> <note...>
+  fm-secondmate-report.sh ${TASK_USAGE}--doc <verb> <corr_id> <doc-path> <note...>
 EOF
   exit 2
 }
 
-# --escalate: this home's OWN escalation, with no correlation id.
-if [ "${1:-}" = "--escalate" ]; then
-  shift
-  [ $# -ge 1 ] || usage
-  VERB=$1
-  shift
-  KEY=
-  if [ "${1:-}" = "--key" ]; then
-    [ $# -ge 2 ] || usage
-    KEY=$2
-    shift 2
-  fi
-  # The paused and resolved spellings come from fm-classify-lib.sh's own
-  # constants rather than being restated here, so this writer cannot drift from
-  # the vocabulary the fold consumes.
-  ESC_PAUSED_VERB=${FM_CLASSIFY_PAUSED_VERB:-$FM_CLASSIFY_PAUSED_VERB_DEFAULT}
-  ESC_RESOLVE_VERB=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
-  case "$VERB" in
-    working|needs-decision|blocked|done|failed) ;;
-    "$ESC_PAUSED_VERB"|"$ESC_RESOLVE_VERB") ;;
-    *)
-      echo "error: --escalate verb must be one of working, needs-decision, blocked, $ESC_PAUSED_VERB, done, failed, $ESC_RESOLVE_VERB (got '$VERB')" >&2
-      exit 1
-      ;;
-  esac
-  case "$KEY" in
-    '') ;;
-    *[!A-Za-z0-9._-]*)
-      echo "error: --key '$KEY' is not a valid decision key (allowed: A-Z a-z 0-9 . _ -)" >&2
-      exit 1
-      ;;
-  esac
-  NOTE=$*
-  [ -n "$NOTE" ] || { echo "error: --escalate requires a note" >&2; exit 1; }
-  FM_HOME=${FM_HOME:-$(cd "$SCRIPT_DIR/.." && pwd)}
-  STATE=${FM_STATE_OVERRIDE:-$FM_HOME/state}
-  # shellcheck source=bin/fm-wake-lib.sh
-  . "$SCRIPT_DIR/fm-wake-lib.sh"
-  # A reserved key namespace has exactly one owning library; a self-raised
-  # escalation must never claim one, or it could block that owner's close.
-  if [ -n "$KEY" ] && fm_classify_decision_key_is_reserved "$KEY"; then
-    echo "error: --key '$KEY' is in a reserved namespace whose owning library is the only writer that may open or close it; pick a key of your own." >&2
-    exit 1
-  fi
-  ESC_RC=0
-  CHANNEL=$(fm_parent_channel_path "$FM_HOME" "$STATE") || ESC_RC=$?
-  case "$ESC_RC" in
-    0) ;;
-    1)
-      echo "error: $FM_HOME is not a secondmate home, so it has no parent escalation channel; --escalate applies only to a seeded secondmate home." >&2
-      exit 1
-      ;;
-    *)
-      echo "error: $FM_HOME is a secondmate home, but its parent escalation channel cannot be resolved from .fm-secondmate-home and .fm-secondmate-parent; repair the parent binding rather than writing this escalation somewhere else." >&2
-      exit 1
-      ;;
-  esac
-  NOTE=$(printf '%s' "$NOTE" | tr '\n\r\t' '   ' | LC_ALL=C tr -d '\000-\037\177')
-  if [ -n "$KEY" ]; then
-    LINE_PREFIX="$VERB [key=$KEY]: "
-  else
-    LINE_PREFIX="$VERB: "
-  fi
-  fm_cap_prefixed_line_var "$LINE_PREFIX" "$NOTE" \
-    || { echo "error: --key '$KEY' is too long to preserve in the parent escalation channel" >&2; exit 1; }
-  case "$VERB" in
-    needs-decision|blocked)
-      fm_parent_channel_append transition "$CHANNEL" "$FM_LINE_CAP_LINE" open "${KEY:-default}"
-      ;;
-    "$ESC_RESOLVE_VERB")
-      fm_parent_channel_append transition "$CHANNEL" "$FM_LINE_CAP_LINE" close "${KEY:-default}"
-      ;;
-    *)
-      fm_parent_channel_append event "$CHANNEL" "$FM_LINE_CAP_LINE"
-      ;;
-  esac || { echo "error: could not append the escalation to $CHANNEL" >&2; exit 1; }
-  printf 'escalated to %s\n' "$CHANNEL"
-  exit 0
-fi
-
 DOC_MODE=0
-if [ "${1:-}" = "--doc" ]; then
+CHILD=
+if [ "$CHILD_RESULTS" = 1 ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --doc) DOC_MODE=1; shift ;;
+      --task)
+        [ $# -ge 2 ] && [ -n "$2" ] || usage
+        CHILD=$2
+        shift 2
+        ;;
+      *) break ;;
+    esac
+  done
+elif [ "${1:-}" = "--doc" ]; then
   DOC_MODE=1
   shift
 fi
 
-[ $# -ge 4 ] || usage
-STATUS_FILE=$1
-VERB=$2
-CORR=$3
-shift 3
+[ $# -ge 2 ] || usage
+VERB=$1
+CORR=$2
+shift 2
+if [ "$DOC_MODE" = 1 ]; then
+  [ $# -ge 1 ] && [ -n "$1" ] || usage
+else
+  [ $# -ge 1 ] && [ -n "$*" ] || usage
+fi
 
 case "$CORR" in
   corr=*) CORR=${CORR#corr=} ;;
@@ -160,31 +99,51 @@ case "$CORR" in
     ;;
 esac
 
-case "$STATUS_FILE" in
-  '') usage ;;
+HOME_DIR=$CALLER_FM_HOME
+case "$HOME_DIR" in
+  '')
+    echo "error: FM_HOME is required so the helper can resolve the parent channel" >&2
+    exit 1
+    ;;
 esac
-mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null || true
-if [ ! -d "$(dirname "$STATUS_FILE")" ]; then
-  echo "error: cannot create parent directory for status file '$STATUS_FILE'" >&2
+STATE_DIR="${FM_STATE_OVERRIDE:-$HOME_DIR/state}"
+
+DESTINATION=
+DEST_RC=0
+DESTINATION=$(fm_parent_channel_destination "$HOME_DIR" "$STATE_DIR") || DEST_RC=$?
+if [ "$DEST_RC" -ne 0 ] || [ -z "$DESTINATION" ]; then
+  echo "error: cannot resolve the parent channel from this home (not a seeded secondmate?)" >&2
   exit 1
+fi
+mkdir -p "$(dirname "$DESTINATION")" 2>/dev/null || true
+if [ ! -d "$(dirname "$DESTINATION")" ]; then
+  echo "error: cannot create parent directory for status file '$DESTINATION'" >&2
+  exit 1
+fi
+
+# The child's state is read last, immediately before the line is written.
+CHILD_MARKER=
+if fm_pending_reply_child_id_valid "$CHILD"; then
+  CHILD_STATE=unknown
+  CHILD_RAW=$(FM_HOME="$HOME_DIR" "$SCRIPT_DIR/fm-crew-state.sh" "$CHILD" 2>/dev/null | head -1) || true
+  case "$CHILD_RAW" in
+    'state: '*) CHILD_STATE=${CHILD_RAW#state: }; CHILD_STATE=${CHILD_STATE%% *} ;;
+  esac
+  CHILD_MARKER=" $(fm_pending_reply_child_marker "$CHILD" "$CHILD_STATE")"
 fi
 
 token=$(fm_pending_reply_corr_token "$CORR")
 if [ "$DOC_MODE" = 1 ]; then
-  [ $# -ge 1 ] || usage
   DOC_PATH=$1
   shift
   NOTE=$*
   if [ -n "$NOTE" ]; then
-    printf '%s [%s]: %s (%s via-helper)\n' "$VERB" "$token" "$NOTE" "$DOC_PATH" >> "$STATUS_FILE"
+    printf -v line '%s [%s]: %s (%s via-helper%s)' "$VERB" "$token" "$NOTE" "$DOC_PATH" "$CHILD_MARKER"
   else
-    printf '%s [%s]: %s (via-helper)\n' "$VERB" "$token" "$DOC_PATH" >> "$STATUS_FILE"
+    printf -v line '%s [%s]: %s (via-helper%s)' "$VERB" "$token" "$DOC_PATH" "$CHILD_MARKER"
   fi
 else
   NOTE=$*
-  if [ -n "$NOTE" ]; then
-    printf '%s [%s]: %s (via-helper)\n' "$VERB" "$token" "$NOTE" >> "$STATUS_FILE"
-  else
-    printf '%s [%s]: (via-helper)\n' "$VERB" "$token" >> "$STATUS_FILE"
-  fi
+  printf -v line '%s [%s]: %s (via-helper%s)' "$VERB" "$token" "$NOTE" "$CHILD_MARKER"
 fi
+printf '%s\n' "$(status_stamp_line "$line")" >> "$DESTINATION"

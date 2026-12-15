@@ -75,7 +75,7 @@ make_case() {
   local id=$1 case_dir fakebin
   case_dir="$TMP_ROOT/$id"
   fakebin="$case_dir/fakebin"
-  mkdir -p "$case_dir/state" "$case_dir/config" "$case_dir/home" \
+  mkdir -p "$case_dir/state" "$case_dir/config" "$case_dir/home/data" \
     "$case_dir/firstmate-root" "$fakebin"
 
   cat > "$fakebin/treehouse" <<'SH'

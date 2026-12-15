@@ -6,17 +6,30 @@
 #   - The running firstmate repo (on its default branch) fast-forwards from
 #     origin; a leased secondmate home (detached HEAD on the default branch)
 #     fast-forwards the same way.
-#   - FAST-FORWARD ONLY: a dirty, diverged, offline, or wrong-branch target is
+#   - A dirty, offline, wrong-branch, or genuinely unique diverged target is
 #     skipped and reported, never forced or stashed, so unlanded work survives.
+#     Divergence leaves a durable reconciliation record, while a clean local
+#     result already present upstream after a squash merge heals automatically.
 #   - The update is a single-parent fast-forward (never a merge commit) and a
 #     fast-forward of one worktree never disturbs another worktree's checkout
 #     or the shared default branch.
 #   - The caller-action summary is correct: reread-firstmate flips to yes only
 #     when the instruction surface (AGENTS.md / bin / .agents/skills) changed, and
-#     nudge-secondmates lists exactly the live secondmates that advanced.
+#     the two secondmate action sets are disjoint and correctly gated -
+#     restart-secondmates carries EVERY live mate this pass left on origin's tip
+#     whose recorded runtime can prove a restart, INCLUDING one that was already
+#     there and one whose advance touched no instruction surface, because a
+#     restart is also what re-resolves launch-time harness wiring; a live mate
+#     whose runtime cannot prove a restart falls to nudge-secondmates; and a mate
+#     whose home was skipped or whose endpoint is stopped gets no action at all.
 #   - Secondmate homes resolve from both state/<id>.meta and the
 #     data/secondmates.md registry, deduped, and the firstmate repo is never
 #     re-processed as one of its own secondmates.
+#   - An optional config/self-update-source moves the primary to that one remote
+#     branch instead of origin, under the same fast-forward guards, and local
+#     secondmates (linked worktree or standalone clone) follow the primary's
+#     resulting commit; an unusable file refuses the whole update before
+#     anything moves rather than falling back to origin.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -35,7 +48,29 @@ TMP_ROOT=$(fm_test_tmproot fm-update-tests)
 new_world() {
   local name=$1 w
   w="$TMP_ROOT/$name"
-  mkdir -p "$w/home/state" "$w/home/data"
+  mkdir -p "$w/home/state" "$w/home/data" "$w/fakebin" "$w/fake"
+  : > "$w/fake/windows"
+  cat > "$w/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+set -u
+case "${1:-}" in
+  list-windows) cat "$FM_FAKE_DIR/windows" ;;
+  display-message)
+    target=
+    for arg in "$@"; do
+      case "$arg" in main:fm-*) target=$arg ;; esac
+    done
+    case "${*: -1}" in
+      *pane_current_command*)
+        id=${target##*fm-}
+        if [ -e "$FM_FAKE_DIR/dead-$id" ]; then printf 'zsh\n'; else printf 'claude\n'; fi
+        ;;
+      *) printf '\n' ;;
+    esac
+    ;;
+esac
+SH
+  chmod +x "$w/fakebin/tmux"
   # Fresh watcher beacon keeps fm-guard quiet.
   touch "$w/home/state/.last-watcher-beat"
 
@@ -45,11 +80,10 @@ new_world() {
 
   printf 'v1\n' > "$w/seed/AGENTS.md"
   printf 'r1\n' > "$w/seed/README.md"
-  # Mirror production: config/ is gitignored, so a home-local config/update-remote
-  # never makes the working tree read as dirty and never blocks a fast-forward.
-  printf 'config/\n' > "$w/seed/.gitignore"
   mkdir -p "$w/seed/bin" "$w/seed/.agents/skills"
   printf 'echo a\n' > "$w/seed/bin/tool.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$w/seed/bin/fm-remote-secondmate-control.sh"
+  chmod +x "$w/seed/bin/fm-remote-secondmate-control.sh"
   printf 's1\n' > "$w/seed/.agents/skills/note.md"
   git -C "$w/seed" add -A
   git -C "$w/seed" commit -qm c1
@@ -63,19 +97,30 @@ new_world() {
 
 # Add a secondmate home as a DETACHED worktree of the firstmate repo (matching
 # how treehouse leases a secondmate home), plus its state meta. Args: world id.
+# The recorded runtime matters to the action split, so it is part of the fixture:
+# harness defaults to a control-verified adapter on the default (tmux) backend,
+# which is what makes a restart provable. Pass a backend to model one that cannot
+# prove an agent stopped.
 add_sm() {
-  local w=$1 id=$2
+  local w=$1 id=$2 harness=${3:-claude} backend=${4:-}
   git -C "$w/main" worktree add -q --detach "$w/$id" main
   {
     printf 'window=main:fm-%s\n' "$id"
+    printf 'endpoint_task_id=%s\n' "$id"
+    printf 'worktree=%s/%s\n' "$w" "$id"
+    printf 'project=%s/%s\n' "$w" "$id"
     printf 'kind=secondmate\n'
+    printf 'harness=%s\n' "$harness"
+    [ -z "$backend" ] || printf 'backend=%s\n' "$backend"
     printf 'home=%s/%s\n' "$w" "$id"
   } > "$w/home/state/$id.meta"
+  printf 'fm-%s\n' "$id" >> "$w/fake/windows"
   printf '%s\n' "$id" > "$w/$id/.fm-secondmate-home"
 }
 
-# Advance origin by one commit. mode=instr changes the instruction surface
-# (AGENTS.md, bin, .agents/skills) plus README; mode=readme changes only README.
+# Advance origin by one commit. mode=instr changes the whole instruction surface
+# (AGENTS.md, bin, .agents/skills) plus README; mode=bin changes only bin/, which
+# a running agent re-executes rather than holding; mode=readme changes only README.
 bump_origin() {
   local w=$1 mode=$2
   git -C "$w/seed" pull -q origin main >/dev/null 2>&1 || true
@@ -85,6 +130,9 @@ bump_origin() {
     printf 'echo b\n' > "$w/seed/bin/tool.sh"
     printf 's2\n' > "$w/seed/.agents/skills/note.md"
   fi
+  if [ "$mode" = bin ]; then
+    printf 'echo b-%s\n' "$RANDOM" > "$w/seed/bin/tool.sh"
+  fi
   git -C "$w/seed" add -A
   git -C "$w/seed" commit -qm "bump-$mode"
   git -C "$w/seed" push -q origin main
@@ -92,38 +140,9 @@ bump_origin() {
 
 run_update() {
   local w=$1
-  FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>/dev/null
-}
-
-# Create a second bare repo forked from origin's current tip and register it as
-# a `fork` remote on the firstmate checkout (shared by its worktrees, matching a
-# re-pointed home that added the fork alongside origin). The fork starts equal to
-# origin; bump_fork advances it independently so a fetch-from-fork test can prove
-# the home landed the FORK's tip, not origin's.
-add_fork() {
-  local w=$1
-  git clone -q --bare "$w/origin.git" "$w/fork.git"
-  git -C "$w/main" remote add fork "$w/fork.git"
-}
-
-# Advance the fork by one clean commit (a descendant of origin's tip), changing
-# the instruction surface so an advance implies a reread/nudge.
-bump_fork() {
-  local w=$1
-  rm -rf "$w/forkseed"
-  git clone -q "$w/fork.git" "$w/forkseed" 2>/dev/null
-  printf 'v-fork\n' > "$w/forkseed/AGENTS.md"
-  printf 'echo fork\n' > "$w/forkseed/bin/tool.sh"
-  git -C "$w/forkseed" add -A
-  git -C "$w/forkseed" commit -qm bump-fork
-  git -C "$w/forkseed" push -q origin main   # this clone's origin == fork.git
-}
-
-# Point a home's update source at the `fork` remote via its own gitignored config.
-point_at_fork() {
-  local home=$1
-  mkdir -p "$home/config"
-  printf 'fork\n' > "$home/config/update-remote"
+  PATH="$w/fakebin:$PATH" FM_FAKE_DIR="$w/fake" \
+    FM_SSH_BIN="${FM_TEST_SSH_BIN:-ssh}" \
+    FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>/dev/null
 }
 
 # --- T1: main + secondmate behind, instruction change; FF, not a merge ------
@@ -141,7 +160,8 @@ test_updates_main_and_secondmate() {
   assert_contains "$out" "firstmate: updated " "firstmate fast-forwarded"
   assert_contains "$out" "secondmate sm1: updated " "secondmate fast-forwarded"
   assert_contains "$out" "reread-firstmate: yes" "instruction change triggers reread"
-  assert_contains "$out" "nudge-secondmates: fm-sm1" "updated secondmate is nudged"
+  assert_contains "$out" "restart-secondmates: fm-sm1" "a changed AGENTS.md must move the secondmate into the restart set"
+  assert_contains "$out" "nudge-secondmates: none" "a restarted secondmate must not also be nudged"
 
   # Fast-forward landed: HEAD == origin/main on both targets.
   [ "$(git -C "$w/main" rev-parse HEAD)" = "$(git -C "$w/main" rev-parse origin/main)" ] \
@@ -158,7 +178,7 @@ test_updates_main_and_secondmate() {
     || fail "firstmate tip is not a single-parent fast-forward"
   [ "$(git -C "$w/sm1" rev-list --parents -n1 HEAD | wc -w | tr -d ' ')" -eq 2 ] \
     || fail "secondmate tip is not a single-parent fast-forward"
-  pass "T1 main + secondmate fast-forward (single-parent), reread + nudge signalled"
+  pass "T1 main + secondmate fast-forward (single-parent), reread + restart signalled"
 }
 
 # --- T3: README-only change does not trigger a reread ----------------------
@@ -172,9 +192,113 @@ test_reread_gate_is_instruction_only() {
 
   assert_contains "$out" "firstmate: updated " "firstmate still advanced"
   assert_contains "$out" "reread-firstmate: no" "non-instruction change skips reread"
-  # The secondmate still advanced, so it is still nudged (update-based nudge).
-  assert_contains "$out" "nudge-secondmates: fm-sm1" "advanced secondmate still nudged"
-  pass "T3 reread gates on instruction surface, nudge on advancement"
+  # The running firstmate reads nothing new, but the mate's agent still holds its
+  # launch-time wiring from before the pass, which only a restart re-resolves.
+  assert_contains "$out" "restart-secondmates: fm-sm1" \
+    "a live mate on the new tip must restart even when no instruction file moved"
+  assert_contains "$out" "nudge-secondmates: none" "a restarted secondmate must not also be nudged"
+  pass "T3 a non-instruction advance still restarts the live secondmate"
+}
+
+# --- T3b: a bin/-only advance restarts too ---------------------------------
+# Helpers under bin/ do reload themselves on the next call, but the mate's agent
+# still froze its launch-time harness wiring before this pass, so the restart is
+# not redundant and the old bin/-only carve-out no longer applies.
+test_bin_only_advance_restarts() {
+  local w out
+  w=$(new_world t3b)
+  add_sm "$w" sm1
+  bump_origin "$w" bin
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "reread-firstmate: yes" "a bin/ change is still an instruction-surface advance"
+  assert_contains "$out" "restart-secondmates: fm-sm1" "a bin/-only advance must still restart the live mate"
+  assert_contains "$out" "nudge-secondmates: none" "a restarted secondmate must not also be nudged"
+  pass "T3b a bin/-only advance restarts the secondmate"
+}
+
+# --- T3c: an unverifiable runtime receives the fallback nudge ----------------
+test_unprovable_runtime_gets_fallback_nudge() {
+  local w out
+  w=$(new_world t3c)
+  # zellij has no recovery-grade agent-state classifier, so no restart there can
+  # ever prove the old agent stopped and the replacement came up.
+  add_sm "$w" sm1 claude zellij
+  bump_origin "$w" instr
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "restart-secondmates: none" "an unprovable runtime must stay out of the restart set"
+  assert_contains "$out" "nudge-secondmates: fm-sm1" "an unverifiable runtime must retain the fallback re-read nudge"
+  pass "T3c an unverifiable secondmate receives the fallback nudge"
+}
+
+# --- T3d: an already-stopped mate is left to startup recovery ---------------
+test_dead_secondmate_gets_no_action() {
+  local w out
+  w=$(new_world t3d)
+  add_sm "$w" sm1
+  : > "$w/fake/dead-sm1"
+  bump_origin "$w" instr
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "secondmate sm1: updated " "the stopped mate's safe checkout still advances"
+  assert_contains "$out" "restart-secondmates: none" "a stopped mate must not be sent to restart"
+  assert_contains "$out" "nudge-secondmates: none" "a stopped mate must not receive a queued nudge"
+  pass "T3d an already-stopped secondmate is left to startup recovery"
+}
+
+# --- T3e: a legacy remote advance still restarts ---------------------------
+# The host's instr= suffix is reporting detail; the parent no longer routes on it,
+# so an older host that cannot report a diff can no longer suppress the restart.
+test_legacy_remote_advance_restarts() {
+  local w out fake_ssh
+  w=$(new_world t3e)
+  fake_ssh="$w/fakebin/fake-ssh"
+  cat > "$fake_ssh" <<'SH'
+#!/usr/bin/env bash
+set -u
+cat > /dev/null
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o) shift 2 ;; --) shift; break ;; *) exit 90 ;; esac
+done
+shift 2
+argv_b64=$4
+decode() { printf '%s' "$1" | base64 --decode 2>/dev/null || printf '%s' "$1" | base64 -D; }
+rargs=()
+while IFS= read -r -d '' a; do rargs+=("$a"); done < <(decode "$argv_b64")
+case "${rargs[1]:-}" in
+  update) printf 'synced: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
+  state) printf 'alive\n' ;;
+  *) exit 91 ;;
+esac
+SH
+  chmod +x "$fake_ssh"
+  cat > "$w/home/state/sm1.meta" <<EOF
+window=remote:sm1
+endpoint_task_id=sm1
+worktree=/srv/sm1
+project=/srv/sm1
+harness=claude
+kind=secondmate
+home=/srv/sm1
+remote_host=remote-mac
+remote_backend=herdr
+EOF
+  printf -- '- sm1 - remote domain (host: remote-mac; root: /srv/fm; home: /srv/sm1; scope: things; projects: p; added 2026-09-03)\n' \
+    > "$w/home/data/secondmates.md"
+
+  out=$(FM_TEST_SSH_BIN="$fake_ssh" run_update "$w")
+
+  assert_contains "$out" "remote secondmate sm1: updated on remote-mac" \
+    "the legacy remote advance was not accepted"
+  assert_contains "$out" "restart-secondmates: fm-sm1" \
+    "a live remote mate on the new tip must restart even when the host reports no instruction diff"
+  assert_contains "$out" "nudge-secondmates: none" \
+    "a restarted remote mate must not also be steered"
+  pass "T3e a legacy remote advance still restarts the live remote mate"
 }
 
 # --- T4: dirty secondmate is skipped, its edit preserved -------------------
@@ -196,7 +320,7 @@ test_dirty_secondmate_skipped() {
 
 # --- T5: diverged secondmate is skipped, its commit preserved --------------
 test_diverged_secondmate_skipped() {
-  local w out before
+  local w out before marker second_out
   w=$(new_world t5)
   add_sm "$w" sm1
   # Local commit on the secondmate's detached HEAD makes it diverge from origin.
@@ -209,27 +333,99 @@ test_diverged_secondmate_skipped() {
   out=$(run_update "$w")
 
   assert_contains "$out" "secondmate sm1: skipped: diverged from origin/main" "diverged home skipped"
+  assert_contains "$out" "reconciliation required (record:" "diverged skip is actionable"
   assert_not_contains "$out" "fm-sm1" "diverged secondmate is not nudged"
   [ "$(git -C "$w/sm1" rev-parse HEAD)" = "$before" ] \
     || fail "diverged secondmate HEAD moved (unlanded work at risk)"
-  pass "T5 diverged secondmate skipped, local commit preserved"
+  marker="$w/home/state/.secondmate-update-reconcile/sm1.pending"
+  assert_present "$marker" "diverged secondmate did not retain a durable reconciliation record"
+  assert_grep 'schema=fm-secondmate-update-reconcile.v1' "$marker" "divergence record schema missing"
+  assert_grep "local_commit=$before" "$marker" "divergence record lost the protected local commit"
+
+  second_out=$(run_update "$w")
+  assert_contains "$second_out" "reconciliation required (record: $marker)" \
+    "a later update did not surface the durable divergence"
+  pass "T5 diverged secondmate is preserved and durably actionable"
 }
 
-# --- T6: idempotent; second run reports already current --------------------
-test_idempotent_already_current() {
-  local w out
+test_squash_merged_divergence_reconciles() {
+  local w branch_base local_tip out marker
+  w=$(new_world t5b)
+  add_sm "$w" sm1
+  branch_base=$(git -C "$w/sm1" rev-parse HEAD)
+
+  printf 'v2\n' > "$w/sm1/AGENTS.md"
+  git -C "$w/sm1" add AGENTS.md
+  git -C "$w/sm1" commit -qm local-instructions
+  printf 'echo squash-landed\n' > "$w/sm1/bin/tool.sh"
+  git -C "$w/sm1" add bin/tool.sh
+  git -C "$w/sm1" commit -qm local-tooling
+  local_tip=$(git -C "$w/sm1" rev-parse HEAD)
+
+  bump_origin "$w" readme
+  out=$(run_update "$w")
+  marker="$w/home/state/.secondmate-update-reconcile/sm1.pending"
+  assert_contains "$out" "secondmate sm1: skipped: diverged from origin/main" \
+    "unique local work was not initially protected"
+  assert_present "$marker" "initial divergence did not leave its durable record"
+
+  git -C "$w/sm1" diff "$branch_base" "$local_tip" | git -C "$w/seed" apply
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm squash-local-contribution
+  git -C "$w/seed" push -q origin main
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "secondmate sm1: reconciled redundant divergence" \
+    "the squash-merged local result did not heal"
+  [ "$(git -C "$w/sm1" rev-parse HEAD)" = "$(git -C "$w/sm1" rev-parse origin/main)" ] \
+    || fail "reconciled secondmate did not reach origin/main"
+  assert_absent "$marker" "successful reconciliation left the divergence marker behind"
+  assert_contains "$out" "restart-secondmates: fm-sm1" \
+    "the reconciled live secondmate was excluded from restart"
+  pass "T5b squash-merged divergence heals and rejoins live convergence"
+}
+
+# --- T6: the git side is idempotent; the restart set is not -----------------
+# This is the SSHHIP case: that mate's home was already at the target commit, so
+# the old classifier skipped it entirely and its agent kept running the launch-time
+# wiring it started with. An already-current live mate must still be restarted.
+test_already_current_secondmate_still_restarts() {
+  local w out restart_line
   w=$(new_world t6)
   add_sm "$w" sm1
   bump_origin "$w" instr
   run_update "$w" >/dev/null   # first run advances both
 
-  out=$(run_update "$w")       # second run: nothing to do
+  out=$(run_update "$w")       # second run: nothing left to fast-forward
 
   assert_contains "$out" "firstmate: already current" "firstmate already current"
   assert_contains "$out" "secondmate sm1: already current" "secondmate already current"
   assert_contains "$out" "reread-firstmate: no" "no reread when nothing changed"
-  assert_contains "$out" "nudge-secondmates: none" "no nudge when nothing advanced"
-  pass "T6 idempotent: a second run is a no-op"
+  restart_line=$(printf '%s\n' "$out" | grep '^restart-secondmates:')
+  assert_contains "$restart_line" "fm-sm1" \
+    "an already-current live secondmate must still be in the restart set"
+  assert_contains "$out" "nudge-secondmates: none" "a restarted secondmate must not also be nudged"
+  pass "T6 an already-current live secondmate is still restarted"
+}
+
+# --- T6b: an already-current mate that cannot be restarted stays honest -----
+# Unconditional restart must not become an unconditional CLAIM of one.
+test_already_current_unprovable_mate_is_nudged() {
+  local w out restart_line nudge_line
+  w=$(new_world t6b)
+  add_sm "$w" sm1 claude zellij
+  bump_origin "$w" instr
+  run_update "$w" >/dev/null   # first run advances both
+
+  out=$(run_update "$w")       # second run: the home is already on the tip
+
+  assert_contains "$out" "secondmate sm1: already current" "the mate must need no advance"
+  restart_line=$(printf '%s\n' "$out" | grep '^restart-secondmates:')
+  nudge_line=$(printf '%s\n' "$out" | grep '^nudge-secondmates:')
+  assert_not_contains "$restart_line" "sm1" "an unprovable runtime must stay out of the restart set"
+  assert_contains "$nudge_line" "fm-sm1" "an unprovable runtime must keep the honest re-read steer"
+  pass "T6b an already-current mate with an unprovable runtime is steered, not claimed as reloaded"
 }
 
 # --- T7: registry backstop + dedup + self-exclusion, one world -------------
@@ -264,7 +460,11 @@ test_registry_backstop_dedup_and_self_exclusion() {
   # output, where 'secondmate reg1: updated' legitimately appears).
   local nudge_line
   nudge_line=$(printf '%s\n' "$out" | grep '^nudge-secondmates:')
-  assert_contains "$nudge_line" "fm-sm1" "live-meta secondmate is nudged"
+  local restart_line
+  restart_line=$(printf '%s\n' "$out" | grep '^restart-secondmates:')
+  assert_contains "$restart_line" "fm-sm1" "live-meta secondmate is restarted"
+  assert_not_contains "$restart_line" "reg1" "registry-only secondmate without live metadata gets no action"
+  assert_not_contains "$nudge_line" "sm1" "a restarted secondmate must not also be nudged"
   assert_not_contains "$nudge_line" "reg1" "registry-only secondmate without live metadata is not nudged"
   pass "T7 registry backstop resolves, dedups meta+registry, excludes the firstmate repo"
 }
@@ -325,83 +525,190 @@ test_unsafe_secondmate_home_skipped_before_git_update() {
   pass "T11 unsafe secondmate home is not fast-forwarded"
 }
 
-# --- T12: config/update-remote redirects the fetch to the fork -------------
-# The fork-as-source switch: a home whose config/update-remote says `fork`
-# fast-forwards to the FORK's tip, not origin's. origin is left behind on
-# purpose (only the fork is bumped), so landing the fork tip proves the source
-# actually moved. Same guards, different remote: the advance still flips
-# reread/nudge because the instruction surface changed.
-test_config_remote_redirects_to_fork() {
-  local w out
+# --- T12: a self-update rebinds a locally armed watch on the primary --------
+# A self-update fast-forwards bin/ in place, changing bytes an armed
+# fm-procevent-when watch's trust binding was hashed against with no
+# tampering involved; without a rebind the very next fire would be refused.
+test_primary_update_rebinds_local_watch() {
+  local w before_hash after_hash out spec
   w=$(new_world t12)
-  add_sm "$w" sm1
-  add_fork "$w"
-  bump_fork "$w"                 # fork advances; origin stays at the seed commit
-  point_at_fork "$w/main"
-  point_at_fork "$w/sm1"
+  mkdir -p "$w/seed/bin"
+  printf "#!/usr/bin/env bash\necho v1 >> \"\$1\"\n" > "$w/seed/bin/watched-action.sh"
+  chmod +x "$w/seed/bin/watched-action.sh"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm add-watched-action
+  git -C "$w/seed" push -q origin main
+  git -C "$w/main" pull -q origin main
+
+  FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$ROOT/bin/fm-procevent-when.sh" \
+    arm rebind-primary --interval 60 --stable 1 \
+    --condition true --action "$w/main/bin/watched-action.sh" "$w/rebind.log" >/dev/null
+  spec="$w/home/state/when/when-rebind-primary.spec"
+  before_hash=$(grep '^action_sha256=' "$spec")
+
+  printf "#!/usr/bin/env bash\necho v2 >> \"\$1\"\n" > "$w/seed/bin/watched-action.sh"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm bump-watched-action
+  git -C "$w/seed" push -q origin main
 
   out=$(run_update "$w")
 
-  assert_contains "$out" "firstmate: updated " "firstmate fast-forwarded from the fork"
-  assert_contains "$out" "secondmate sm1: updated " "secondmate fast-forwarded from the fork"
-  assert_contains "$out" "reread-firstmate: yes" "fork advance changed instructions"
-  assert_contains "$out" "nudge-secondmates: fm-sm1" "advanced secondmate nudged"
-  # Landed the FORK tip, not origin's.
-  [ "$(git -C "$w/main" rev-parse HEAD)" = "$(git -C "$w/main" rev-parse fork/main)" ] \
-    || fail "firstmate did not land the fork tip"
-  [ "$(git -C "$w/main" rev-parse HEAD)" != "$(git -C "$w/main" rev-parse origin/main)" ] \
-    || fail "firstmate landed origin's tip, the source did not switch"
-  [ "$(git -C "$w/sm1" rev-parse HEAD)" = "$(git -C "$w/sm1" rev-parse fork/main)" ] \
-    || fail "secondmate did not land the fork tip"
-  grep -qx 'v-fork' "$w/main/AGENTS.md" || fail "fork content not present after update"
-  pass "T12 config/update-remote fetches the fork, not origin"
+  assert_contains "$out" "firstmate: updated " "the primary still advanced"
+  assert_contains "$out" "rebound: when-rebind-primary" "the primary self-update rebound its own locally armed watch"
+  after_hash=$(grep '^action_sha256=' "$spec")
+  [ "$before_hash" != "$after_hash" ] \
+    || fail "the watch's trust binding was not refreshed to match the updated action bytes"
+  pass "T12 a self-update rebinds a locally armed watch on the primary"
 }
 
-# --- T13: configured remote missing is skipped, nothing forced -------------
-test_config_remote_missing_skipped() {
-  local w out before
+# --- self-update source helpers -------------------------------------------
+
+# Add a standalone-clone secondmate home (its own object store, unlike add_sm's
+# linked worktree), plus its state meta. Args: world id.
+add_standalone_sm() {
+  local w=$1 id=$2
+  git clone -q "$w/origin.git" "$w/$id"
+  git -C "$w/$id" remote set-head origin main >/dev/null 2>&1 || true
+  {
+    printf 'window=main:fm-%s\n' "$id"
+    printf 'endpoint_task_id=%s\n' "$id"
+    printf 'worktree=%s/%s\n' "$w" "$id"
+    printf 'project=%s/%s\n' "$w" "$id"
+    printf 'kind=secondmate\n'
+    printf 'harness=claude\n'
+    printf 'home=%s/%s\n' "$w" "$id"
+  } > "$w/home/state/$id.meta"
+  printf 'fm-%s\n' "$id" >> "$w/fake/windows"
+  printf '%s\n' "$id" > "$w/$id/.fm-secondmate-home"
+}
+
+# Create a bare fork whose `carry` branch is origin's current main plus one
+# carried commit touching the instruction surface, and add it to the primary
+# as the remote `fork`. Echoes the carry commit.
+add_fork_carry() {
+  local w=$1 carry
+  git init -q --bare "$w/fork.git"
+  git -C "$w/seed" pull -q origin main >/dev/null 2>&1 || true
+  git -C "$w/seed" checkout -q -b carry-work
+  printf 'carried\n' >> "$w/seed/AGENTS.md"
+  printf 'echo carried\n' > "$w/seed/bin/tool.sh"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm carried-fix
+  git -C "$w/seed" push -q "$w/fork.git" carry-work:carry
+  carry=$(git -C "$w/seed" rev-parse HEAD)
+  git -C "$w/seed" checkout -q main
+  git -C "$w/main" remote add fork "$w/fork.git"
+  printf '%s\n' "$carry"
+}
+
+write_source() {
+  mkdir -p "$1/home/config"
+  printf '%s\n' "$2" > "$1/home/config/self-update-source"
+}
+
+# --- T13: the primary follows the configured branch; secondmates follow it ---
+test_self_update_source_follows_branch() {
+  local w out carry
   w=$(new_world t13)
-  bump_origin "$w" instr
-  point_at_fork "$w/main"        # asks for `fork` but no fork remote exists
-  before=$(git -C "$w/main" rev-parse HEAD)
+  add_sm "$w" sm1
+  add_standalone_sm "$w" sm2
+  carry=$(add_fork_carry "$w")
+  # origin also moves, and that commit is NOT in the carry branch, so landing
+  # on it would prove origin was used.
+  bump_origin "$w" readme
+  write_source "$w" "fork carry"
 
   out=$(run_update "$w")
 
-  assert_contains "$out" "firstmate: skipped: no fork remote" "missing configured remote skipped"
-  assert_contains "$out" "reread-firstmate: no" "no reread when the home was skipped"
-  [ "$(git -C "$w/main" rev-parse HEAD)" = "$before" ] \
-    || fail "home advanced despite its configured remote being absent"
-  pass "T13 a missing configured update remote is skipped, not silently retried on origin"
+  assert_contains "$out" "self-update source: fork carry" "the configured source is announced"
+  assert_contains "$out" "firstmate: updated " "the primary advanced"
+  assert_equals "$(git -C "$w/main" rev-parse HEAD)" "$carry" "the primary did not land on the configured branch"
+  [ "$(git -C "$w/main" symbolic-ref --short HEAD 2>/dev/null)" = "main" ] \
+    || fail "the primary left its default branch"
+  assert_equals "$(git -C "$w/sm1" rev-parse HEAD)" "$carry" "a linked-worktree secondmate did not follow the primary"
+  assert_equals "$(git -C "$w/sm2" rev-parse HEAD)" "$carry" "a standalone-clone secondmate did not follow the primary"
+  assert_contains "$out" "reread-firstmate: yes" "the carried instruction change triggers a reread"
+  assert_contains "$out" "fm-sm1" "the linked secondmate is routed for restart"
+  assert_contains "$out" "fm-sm2" "the standalone secondmate is routed for restart"
+  assert_not_contains "$out" "nudge-secondmates: fm" "restartable mates are not nudged"
+
+  # Removing the file returns to origin; the carried commit is not in origin, so
+  # that path now reports divergence and moves nothing.
+  rm "$w/home/config/self-update-source"
+  out=$(run_update "$w")
+  assert_not_contains "$out" "self-update source:" "an absent file must not announce a source"
+  assert_contains "$out" "firstmate: skipped: diverged from origin/main" "without the file the origin path is used"
+  assert_equals "$(git -C "$w/main" rev-parse HEAD)" "$carry" "the origin path moved a diverged primary"
+  pass "T13 config/self-update-source moves the primary and its local secondmates to that branch"
 }
 
-# --- T14: guards still hold on the fork source (dirty home skipped) ---------
-test_config_remote_preserves_guards() {
-  local w out
+# --- T14: an unusable config refuses before anything moves ------------------
+test_self_update_source_refuses_unusable_config() {
+  local w before value rc err
   w=$(new_world t14)
   add_sm "$w" sm1
-  add_fork "$w"
-  bump_fork "$w"
-  point_at_fork "$w/sm1"
-  printf 'uncommitted local edit\n' >> "$w/sm1/AGENTS.md"
+  add_fork_carry "$w" >/dev/null
+  bump_origin "$w" instr
+  before=$(git -C "$w/main" rev-parse HEAD)
+
+  for value in "nosuchremote carry" "fork" "fork carry extra" "fork bad..branch" $'fork carry\nfork other'; do
+    write_source "$w" "$value"
+    err=$(PATH="$w/fakebin:$PATH" FM_FAKE_DIR="$w/fake" \
+      FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>&1 >/dev/null)
+    rc=$?
+    [ "$rc" -ne 0 ] || fail "an unusable self-update source ($value) did not refuse"
+    assert_contains "$err" "config/self-update-source" "the refusal ($value) must name the file"
+    assert_equals "$(git -C "$w/main" rev-parse HEAD)" "$before" "the primary moved despite an unusable source ($value)"
+    assert_equals "$(git -C "$w/sm1" rev-parse HEAD)" "$before" "a secondmate moved despite an unusable source ($value)"
+  done
+  pass "T14 an unusable config/self-update-source refuses without falling back to origin"
+}
+
+# --- T15: a rewritten (non-fast-forward) branch is skipped, never forced -------
+test_self_update_source_rewrite_is_skipped() {
+  local w out carry other
+  w=$(new_world t15)
+  add_sm "$w" sm1
+  carry=$(add_fork_carry "$w")
+  write_source "$w" "fork carry"
+  out=$(run_update "$w")
+  assert_equals "$(git -C "$w/main" rev-parse HEAD)" "$carry" "setup: the primary did not reach the branch"
+
+  # Replace the branch with an unrelated line of history.
+  git -C "$w/seed" checkout -q -b rewritten "$carry~1"
+  printf 'other\n' >> "$w/seed/README.md"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm rewritten
+  git -C "$w/seed" push -q -f "$w/fork.git" rewritten:carry
+  other=$(git -C "$w/seed" rev-parse HEAD)
 
   out=$(run_update "$w")
 
-  assert_contains "$out" "secondmate sm1: skipped: dirty working tree" "dirty fork-sourced home skipped"
-  grep -q 'uncommitted local edit' "$w/sm1/AGENTS.md" || fail "dirty edit discarded on fork source"
-  pass "T14 fast-forward guards are preserved when the source is the fork"
+  assert_contains "$out" "firstmate: skipped: diverged from refs/remotes/fork/carry" "a rewritten branch must be skipped"
+  assert_equals "$(git -C "$w/main" rev-parse HEAD)" "$carry" "the primary was moved off its commit"
+  assert_not_equals "$(git -C "$w/main" rev-parse HEAD)" "$other" "the primary was forced to the rewritten branch"
+  assert_contains "$out" "secondmate sm1: already current" "a secondmate stays on the primary's unchanged commit"
+  pass "T15 a non-fast-forward self-update source is skipped, never forced"
 }
 
 test_updates_main_and_secondmate
-test_config_remote_redirects_to_fork
-test_config_remote_missing_skipped
-test_config_remote_preserves_guards
 test_reread_gate_is_instruction_only
+test_bin_only_advance_restarts
+test_unprovable_runtime_gets_fallback_nudge
+test_dead_secondmate_gets_no_action
+test_legacy_remote_advance_restarts
 test_dirty_secondmate_skipped
 test_diverged_secondmate_skipped
-test_idempotent_already_current
+test_squash_merged_divergence_reconciles
+test_already_current_secondmate_still_restarts
+test_already_current_unprovable_mate_is_nudged
 test_registry_backstop_dedup_and_self_exclusion
 test_firstmate_wrong_branch_skipped
 test_firstmate_detached_head_skipped
 test_unsafe_secondmate_home_skipped_before_git_update
+test_primary_update_rebinds_local_watch
+test_self_update_source_follows_branch
+test_self_update_source_refuses_unusable_config
+test_self_update_source_rewrite_is_skipped
 
 echo "# all fm-update tests passed"

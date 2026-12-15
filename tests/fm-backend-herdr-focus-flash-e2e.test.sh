@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-Herdr regression for the projected-cleanup focus flash (upstream
-# ogulcancelik/herdr#1621 family, live on 0.7.5 stable).
+# herdrdev/herdr#1621 family, live on 0.7.5 stable).
 # Part A reproduces the OLD path: an explicit last-pane close that empties a
 # non-focused workspace steals the focused workspace.
 # Part B proves the mitigation: the focus-safe emptying-close plan
@@ -15,7 +15,7 @@
 # On a future release whose explicit close preserves focus, Part A records
 # that and Parts B and C keep outcome-only assertions, so no version is guessed.
 # Every CLI operation is routed through one guarded named non-default lab, and
-# lab teardown verifies that the default fleet session is byte-identical.
+# lab teardown verifies that the configured fleet session is byte-identical.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -235,39 +235,40 @@ C_RIGHT_NEIGHBOUR=$(printf '%s' "$C_ORDER" | tr ',' '\n' | grep -A1 -Fx "$C_DOOM
 C_SURVIVOR_ORDER=$(printf '%s' "$C_ORDER" | tr ',' '\n' | grep -v "^$C_DOOMED_WS\$" | paste -sd, -) \
   || fail 'could not capture the Part C survivor order'
 
-# One persistent background child of the pane's shell, started outside any
-# worktree so nothing reaps it, is enough to fail the proof on every sample.
-lab pane send-text "$C_DOOMED_PANE" 'cd / && sleep 3000 &' >/dev/null \
-  || fail 'could not send the Part C persistent-child command'
-lab pane send-keys "$C_DOOMED_PANE" enter >/dev/null \
-  || fail 'could not submit the Part C persistent-child command'
-C_SHELL_PID=
+# Run one persistent foreground child through Herdr's atomic command surface.
+# This avoids racing separate send-text/send-keys calls, and process-info gives
+# the same public observation the production idle-shell proof consumes.
+lab pane run "$C_DOOMED_PANE" 'cd / && sleep 3000' >/dev/null \
+  || fail 'could not start the Part C persistent-child command'
+C_CHILD_IDENTITY=
+C_PREVIOUS_CHILD_IDENTITY=
 C_CHILD_ATTEMPT=0
 C_CHILD_STABLE=0
 while [ "$C_CHILD_ATTEMPT" -lt 100 ]; do
-  C_SHELL_PID=$(lab pane process-info --pane "$C_DOOMED_PANE" 2>/dev/null \
-    | jq -r '.result.process_info.shell_pid // empty' 2>/dev/null) || C_SHELL_PID=
-  if [ -n "$C_SHELL_PID" ] && ps -axo ppid=,comm= | awk -v parent="$C_SHELL_PID" '
-    $1 == parent {
-      command = $2
-      sub(/^.*\//, "", command)
-      if (command == "sleep") found = 1
-    }
-    END { exit(found ? 0 : 1) }
-  '; then
+  C_CHILD_IDENTITY=$(lab pane process-info --pane "$C_DOOMED_PANE" 2>/dev/null \
+    | jq -er '
+      .result.process_info as $process
+      | $process.foreground_processes
+      | map(select(.pid != $process.shell_pid))
+      | select(length > 0)
+      | [$process.shell_pid, .[0].pid]
+      | @tsv
+    ' 2>/dev/null) || C_CHILD_IDENTITY=
+  if [ -n "$C_CHILD_IDENTITY" ] && [ "$C_CHILD_IDENTITY" = "$C_PREVIOUS_CHILD_IDENTITY" ]; then
     C_CHILD_STABLE=$((C_CHILD_STABLE + 1))
     [ "$C_CHILD_STABLE" -ge 2 ] && break
   else
     C_CHILD_STABLE=0
-    C_SHELL_PID=
   fi
+  C_PREVIOUS_CHILD_IDENTITY=$C_CHILD_IDENTITY
   sleep 0.1
   C_CHILD_ATTEMPT=$((C_CHILD_ATTEMPT + 1))
 done
-[ "$C_CHILD_STABLE" -ge 2 ] || fail 'the Part C doomed pane never acquired a stable persistent sleep child process'
+[ "$C_CHILD_STABLE" -ge 2 ] || fail 'the Part C doomed pane never reported a stable persistent child process'
 
 C_CALL_LOG="$TMP_ROOT/call-c.log"
 C_FOCUS_SAMPLES="$TMP_ROOT/focus-c.samples"
+C_CLOSE_FOCUS="$TMP_ROOT/focus-c-close.snapshot"
 C_OPERATION_ACTIVE="$TMP_ROOT/operation-c.active"
 C_SAMPLER_READY="$TMP_ROOT/sampler-c.ready"
 SAMPLER_STOP="$TMP_ROOT/sampler-c.stop"
@@ -296,14 +297,20 @@ done
 # A short proof budget keeps the exhausted-proof path fast; the count below is
 # what proves the proof was exhausted rather than skipped.
 C_PROOF_POLLS=3
+export -f lab focus_snapshot
 C_OUT=$(PATH="$FAKEBIN:$HERDR_ORIGINAL_PATH" FM_FLASH_CALL_LOG="$C_CALL_LOG" \
+  FM_FLASH_CLOSE_FOCUS="$C_CLOSE_FOCUS" \
   FM_BACKEND_HERDR_IDLE_SHELL_PROOF_POLLS="$C_PROOF_POLLS" bash -c '
   . "$1/bin/backends/herdr.sh"
   fm_backend_herdr_cli() {
     local session=$1
     shift
     printf "%s\n" "$*" >> "$FM_FLASH_CALL_LOG"
-    HERDR_SESSION="$session" herdr "$@" --session "$session"
+    HERDR_SESSION="$session" herdr "$@" --session "$session" || return $?
+    # Observe the real close before the restore can erase its focus change.
+    if [ "$1 $2" = "pane close" ]; then
+      focus_snapshot > "$FM_FLASH_CLOSE_FOCUS" || return 1
+    fi
   }
   fm_backend_herdr_projection_close_pane_focus_preserving "$2" "$3"
 ' _ "$ROOT" "$HERDR_LAB_SESSION" "$C_DOOMED_PANE" 2>&1)
@@ -333,6 +340,8 @@ pass 'fallback: a doomed pane holding a persistent child exhausts the proof and 
 C_AFTER=$(focus_snapshot) || fail 'could not capture the Part C post-close focus'
 [ "$C_AFTER" = "$C_BEFORE" ] \
   || fail "the fallback close left focus off the anchor ($C_BEFORE -> $C_AFTER)"
+[ -s "$C_CLOSE_FOCUS" ] || fail 'Part C did not capture focus immediately after the explicit close'
+C_AT_CLOSE=$(< "$C_CLOSE_FOCUS")
 C_WRONG=$(grep -Fvxc -- "$C_BEFORE" "$C_FOCUS_SAMPLES" || true)
 if [ "$STEAL_LIVE" = 1 ]; then
   # A defective release cannot make this path focus-safe, which is precisely why
@@ -340,10 +349,12 @@ if [ "$STEAL_LIVE" = 1 ]; then
   # explicitly accepted here, but only as a BOUNDED one: the restore backstop
   # must have put the anchor back exactly, and the whole exposure must end with
   # the operation rather than parking the captain somewhere else.
-  [ "$C_WRONG" -ge 1 ] \
-    || fail 'Part C reached the fallback on a defective release but observed no wrong-focus sample at all, so the sampler proved nothing'
-  pass "fallback on a defective release: a bounded wrong-focus window of $C_WRONG samples was fully restored to the anchor"
+  [ "$C_AT_CLOSE" != "$C_BEFORE" ] \
+    || fail 'Part C reached the fallback on a defective release but the explicit close did not change focus'
+  pass 'fallback on a defective release: the explicit close changed focus and the backstop restored the exact anchor'
 else
+  [ "$C_AT_CLOSE" = "$C_BEFORE" ] \
+    || fail "a focus-preserving release changed focus at the explicit close ($C_BEFORE -> $C_AT_CLOSE)"
   [ "$C_WRONG" -eq 0 ] \
     || fail "a focus-preserving release exposed $C_WRONG wrong-focus samples on the fallback path"
   pass 'fallback on a focus-preserving release: the plain explicit close preserved exact focus throughout'
@@ -405,5 +416,5 @@ else
   pass "version floor: an unconfigured home stays projected on herdr $LIVE_VERSION and the explicit opt-in agrees"
 fi
 
-printf 'evidence: herdr=%s protocol=%s steal_live=%s floor_verdict=%s default-session-tripwire=armed\n' \
+printf 'evidence: herdr=%s protocol=%s steal_live=%s floor_verdict=%s fleet-session-tripwire=armed\n' \
   "$LIVE_VERSION" "$LIVE_PROTOCOL" "$STEAL_LIVE" "$FLOOR_VERDICT"
