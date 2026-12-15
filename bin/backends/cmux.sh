@@ -448,7 +448,7 @@ fm_backend_cmux_target_ready() {  # <target> [expected-label]
 fm_backend_cmux_current_path() {  # <target> [expected-label]
   local target=$1 expected_label=${2:-} out line marker_begin="__FM_CMUX_CWD_BEGIN__" marker_end="__FM_CMUX_CWD_END__" in_block=0 chunk="" last=""
   fm_backend_cmux_target_ready "$target" "$expected_label" || return 0
-  fm_backend_cmux_send_text_line "$target" "printf '%s\n' '$marker_begin'; pwd; printf '%s\n' '$marker_end'" "$expected_label" || return 0
+  fm_backend_cmux_send_text_line "$target" "${SPAWN_SHELL_PREFIX-}printf '%s\n' '$marker_begin'; pwd; printf '%s\n' '$marker_end'" "$expected_label" || return 0
   sleep 0.3
   out=$(fm_backend_cmux_capture "$target" 200 "$expected_label") || return 0
   while IFS= read -r line; do
@@ -512,12 +512,16 @@ fm_backend_cmux_send_text_line() {  # <target> <text> [expected-label]
   return 2
 }
 
-# fm_backend_cmux_capture: bounded plain-text surface capture. No herdr-style
-# small-N empty-result bug was found (finding #3), but "fetch generous, trim
-# locally" is kept anyway: a single read-screen call is still bounded by the
-# surface's actual current viewport height regardless of the requested
-# --lines value, so a caller asking for more than the viewport can see would
-# otherwise silently get less than it asked for with no way to tell why.
+# fm_backend_cmux_capture: bounded plain-text surface capture. `--scrollback`
+# is this adapter's explicit opt-in to history, so the result can include
+# lines that have scrolled out of view - it is not a viewport read, and no
+# viewport-only primitive is offered for cmux (see the visible-capture answer in
+# bin/fm-backend.sh's fm_backend_capability). Finding #3's viewport-height cap
+# was observed on read-screen calls; whether a call WITHOUT --scrollback is strictly bounded to
+# the viewport is plausible but has not been live-verified. No herdr-style
+# small-N empty-result bug was found (finding #3); "fetch generous, trim
+# locally" is kept for parity with herdr and so a small caller bound never
+# depends on how read-screen clamps a small --lines value.
 fm_backend_cmux_capture() {  # <target> <lines> [expected-label]
   fm_backend_cmux_target_ready "$1" "${3:-}" || return 1
   local lines=${2:-200} fetch raw out

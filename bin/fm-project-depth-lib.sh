@@ -41,7 +41,7 @@ fm_project_unshallow_if_needed() {  # <project-dir>
   local project=$1 shallow before after fetch_output inspect_output project_top project_abs
   project_top=$(git -C "$project" rev-parse --show-toplevel 2>/dev/null) || project_top=
   project_abs=$(cd "$project" 2>/dev/null && pwd -P) || project_abs=
-  if [ -z "$project_top" ] || [ "$project_top" != "$project_abs" ]; then
+  if [ -z "$project_top" ] || [ -z "$project_abs" ] || ! [ "$project_top" -ef "$project_abs" ]; then
     printf 'project path is not its own Git worktree root\n'
     return 1
   fi

@@ -1,19 +1,36 @@
 #!/usr/bin/env bash
 # Provision and operate an isolated Herdr lab session without risking the live
-# default session.
+# fleet session.
 #
 # Usage:
 #   fm-herdr-lab.sh name <label>
 #   fm-herdr-lab.sh prepare <session>
 #   fm-herdr-lab.sh provision <session>
 #   fm-herdr-lab.sh run <session> <herdr arguments...>
+#   fm-herdr-lab.sh viewer start <session>
+#   fm-herdr-lab.sh viewer stop <session>
 #   fm-herdr-lab.sh stop <session>
 #   fm-herdr-lab.sh teardown <session>
 #
 # Session names must begin with "fm-lab-" and can never be "default".
 # The name command sanitizes the label, caps it at 16 characters, and appends
 # process/random suffixes to keep generated socket paths short.
-# Every Herdr call made here carries a trailing --session <session>.
+# A session whose <herdr config>/sessions/<session>/herdr-client.sock path
+# would exceed the 103-byte sun_path limit is refused by name, prepare and
+# provision.
+# The herdr config root is $XDG_CONFIG_HOME/herdr when XDG_CONFIG_HOME is set,
+# otherwise $HOME/.config/herdr, the same root herdr resolves.
+# The length is counted in bytes, not characters.
+# Provision keeps the lab server output in <session>.server.log in the state
+# directory, truncated on every provision and capped at 4096 bytes (later output
+# is discarded), and shown only as a bounded tail.
+# Provision also stops waiting as soon as the server process exits, and prints
+# the log tail when the session never reports running.
+# On timeout it terminates and reaps the server launch before returning failure;
+# the fleet-state tripwire remains for guarded teardown.
+# Every Herdr call made here carries --session <session>: trailing, or
+# immediately before the first -- delimiter so it stays a Herdr option instead
+# of becoming a passthrough argument such as an agent start argument.
 # The run command rejects caller-supplied --session flags, any leading option
 # before the subcommand, all session lifecycle operations, and every server
 # operation.
@@ -21,8 +38,25 @@
 # delete is available only through teardown.
 # Both paths perform a fresh refuse-default check immediately before each
 # destructive call.
-# Provision records the running default session as a fleet-state tripwire and
+# Provision records the running fleet session as a fleet-state tripwire and
 # teardown requires that record to be identical afterward.
+# The fleet session is "default" unless FM_HERDR_LAB_FLEET_SESSION names the
+# custom session the live fleet runs in; that name must start with an ASCII
+# letter or digit, contain only ASCII letters, digits, underscores, or dashes,
+# and can never be an fm-lab- session.
+# Keep this setting unchanged from preparation/provisioning through teardown,
+# including in cleanup traps, so both snapshots protect the same fleet.
+# Every Herdr call made here clears HERDR_SOCKET_PATH, HERDR_PANE_ID,
+# HERDR_TAB_ID and HERDR_WORKSPACE_ID, which a worker pane inherits from the
+# live session.
+# The viewer command attaches or detaches one real foreground Herdr client on
+# an owned lab session over a fixed 40-row by 120-column pty;
+# bin/fm-herdr-lab-viewer.py owns the pty mechanics.
+# Start succeeds only when that session reports a foreground client and the
+# recorded viewer process still matches its launch identity.
+# Stop signals only identity-matched recorded processes and retains its
+# ownership record until detach is confirmed or the session is stopped or
+# absent; teardown refuses when that stop cannot be confirmed.
 set -u
 
 fm_herdr_lab_error() {
@@ -40,6 +74,22 @@ fm_herdr_lab_validate_name() { # <session>
   return 1
 }
 
+fm_herdr_lab_sun_path_limit=103
+
+fm_herdr_lab_config_dir() {
+  printf '%s/herdr' "${XDG_CONFIG_HOME:-${HOME:-}/.config}"
+}
+
+fm_herdr_lab_check_socket_path() { # <session>
+  local name=$1 path bytes
+  path="$(fm_herdr_lab_config_dir)/sessions/$name/herdr-client.sock"
+  bytes=$(printf '%s' "$path" | LC_ALL=C wc -c | tr -d ' ')
+  if [ "$bytes" -gt "$fm_herdr_lab_sun_path_limit" ]; then
+    fm_herdr_lab_error "session '$name' would bind a ${bytes}-byte socket path, over the $fm_herdr_lab_sun_path_limit-byte sun_path limit: $path"
+    return 1
+  fi
+}
+
 fm_herdr_lab_state_dir() {
   printf '%s' "${FM_HERDR_LAB_STATE_DIR:-${TMPDIR:-/tmp}/fm-herdr-lab-${UID}}"
 }
@@ -48,31 +98,63 @@ fm_herdr_lab_tripwire_path() { # <session>
   printf '%s/%s.fleet-state.json' "$(fm_herdr_lab_state_dir)" "$1"
 }
 
-fm_herdr_lab_raw() { # <session> <herdr arguments...>
-  local name=$1
+# Replaces the calling shell with herdr, so a backgrounded call's $! is the
+# herdr process itself on every bash, including builds that keep a subshell
+# for an async function instead of exec'ing its last command.
+fm_herdr_lab_raw_exec() { # <session> <herdr arguments...>
+  local name=$1 i
   shift
-  HERDR_SESSION="$name" herdr "$@" --session "$name"
+  local -a args=("$@") herdr_args=("$@" --session "$name")
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    [ "${args[i]}" = -- ] || continue
+    herdr_args=("${args[@]:0:i}" --session "$name" "${args[@]:i}")
+    break
+  done
+  exec env -u HERDR_SOCKET_PATH -u HERDR_PANE_ID -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
+    HERDR_SESSION="$name" herdr "${herdr_args[@]}"
+}
+
+fm_herdr_lab_raw() { # <session> <herdr arguments...>
+  (fm_herdr_lab_raw_exec "$@")
 }
 
 fm_herdr_lab_session_list() { # <session>
   fm_herdr_lab_raw "$1" session list --json
 }
 
+fm_herdr_lab_fleet_session() {
+  local fleet=${FM_HERDR_LAB_FLEET_SESSION:-default}
+  if [[ ! "$fleet" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || [[ "$fleet" == fm-lab-* ]]; then
+    fm_herdr_lab_error "FM_HERDR_LAB_FLEET_SESSION must name the live fleet session, never a lab session: $fleet"
+    return 1
+  fi
+  printf '%s' "$fleet"
+}
+
 fm_herdr_lab_fleet_state() { # <session>
-  local name=$1 sessions snapshot
+  local name=$1 fleet sessions snapshot
+  fleet=$(fm_herdr_lab_fleet_session) || return 1
   sessions=$(fm_herdr_lab_session_list "$name" 2>/dev/null) || {
     fm_herdr_lab_error "cannot read Herdr sessions for the fleet-state tripwire"
     return 1
   }
-  snapshot=$(printf '%s' "$sessions" | jq -c '
-    [.sessions[]? | select(.default == true)]
-    | if length == 1 and .[0].name == "default" and .[0].running == true
-      then .[0] | {name, default, running, socket_path}
-      else empty
-      end
+  snapshot=$(printf '%s' "$sessions" | jq -c --arg fleet "$fleet" '
+    if $fleet == "default" then
+      [.sessions[]? | select(.default == true)]
+      | if length == 1 and .[0].name == "default" and .[0].running == true
+        then .[0] | {name, default, running, socket_path}
+        else empty
+        end
+    else
+      [.sessions[]? | select(.name == $fleet)]
+      | if length == 1 and .[0].default == false and .[0].running == true
+        then .[0] | {name, default, running, socket_path}
+        else empty
+        end
+    end
   ' 2>/dev/null)
   [ -n "$snapshot" ] || {
-    fm_herdr_lab_error "fleet-state tripwire requires exactly one running default session"
+    fm_herdr_lab_error "fleet-state tripwire requires exactly one running $fleet session"
     return 1
   }
   printf '%s\n' "$snapshot"
@@ -81,6 +163,7 @@ fm_herdr_lab_fleet_state() { # <session>
 fm_herdr_lab_prepare() { # <session>
   local name=$1 sessions state_dir tripwire
   fm_herdr_lab_validate_name "$name" || return 1
+  fm_herdr_lab_check_socket_path "$name" || return 1
   command -v herdr >/dev/null 2>&1 || { fm_herdr_lab_error "herdr is required"; return 1; }
   command -v jq >/dev/null 2>&1 || { fm_herdr_lab_error "jq is required"; return 1; }
 
@@ -134,7 +217,7 @@ fm_herdr_lab_cli() { # <session> <herdr arguments...>
   for arg in "$@"; do
     case "$arg" in
       --session|--session=*)
-        fm_herdr_lab_error "run forbids caller-supplied --session; the helper appends the lab session"
+        fm_herdr_lab_error "run forbids caller-supplied --session; the helper supplies the lab session"
         return 1
         ;;
     esac
@@ -153,6 +236,227 @@ fm_herdr_lab_cli() { # <session> <herdr arguments...>
   fm_herdr_lab_raw "$name" "$@"
 }
 
+# --- foreground viewer ------------------------------------------------------
+#
+# Herdr counts a client as the session's foreground viewer only once that
+# client reports a usable window grid, so a zero-sized pty attaches nothing and
+# leaves `terminal title clear` answering no_foreground_client. Attaching a
+# real viewer is what lets a test drive the live-client teardown paths instead
+# of only their detached halves. bin/fm-herdr-lab-viewer.py owns the pty and
+# environment mechanics; the guards below own who may be attached to.
+# Per-session locks are deliberately absent: generated fm-lab-<label>-$$-$RANDOM
+# names have no caller that starts one viewer concurrently, so locks add risk.
+# A subsecond interrupt window and SIGKILL residue are accepted in this isolated
+# lab helper because teardown drops any stray viewer connection with the session.
+
+readonly fm_herdr_lab_viewer_timeout_seconds=5
+readonly fm_herdr_lab_viewer_launcher_grace_seconds=6
+
+fm_herdr_lab_viewer_record_path() { # <session>
+  printf '%s/%s.viewer' "$(fm_herdr_lab_state_dir)" "$1"
+}
+
+fm_herdr_lab_viewer_log_path() { # <session>
+  printf '%s/%s.viewer.log' "$(fm_herdr_lab_state_dir)" "$1"
+}
+
+fm_herdr_lab_viewer_launcher_path() {
+  printf '%s/fm-herdr-lab-viewer.py' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+}
+
+# Prints the session's current foreground-client reason, or nothing when it
+# cannot be read.
+fm_herdr_lab_viewer_reason() { # <session>
+  local name=$1 out
+  out=$(fm_herdr_lab_cli "$name" terminal title clear 2>/dev/null) || return 1
+  printf '%s' "$out" | jq -r '.result.reason // empty' 2>/dev/null
+}
+
+fm_herdr_lab_process_start() { # <pid>
+  LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+fm_herdr_lab_process_parent() { # <pid>
+  LC_ALL=C ps -p "$1" -o ppid= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+fm_herdr_lab_viewer_recorded_value() { # <session> <key>
+  local record value
+  record=$(fm_herdr_lab_viewer_record_path "$1")
+  [ -f "$record" ] || return 1
+  value=$(sed -n "s/^$2=//p" "$record" | head -n 1)
+  [ -n "$value" ] || return 1
+  printf '%s' "$value"
+}
+
+fm_herdr_lab_viewer_owned_pair() { # <session>
+  local launcher_pid viewer_pid launcher_start viewer_start current_start parent_pid
+  launcher_pid=$(fm_herdr_lab_viewer_recorded_value "$1" launcher_pid) || return 1
+  viewer_pid=$(fm_herdr_lab_viewer_recorded_value "$1" viewer_pid) || return 1
+  case "$launcher_pid:$viewer_pid" in
+    *[!0-9:]*) return 1 ;;
+  esac
+  launcher_start=$(fm_herdr_lab_viewer_recorded_value "$1" launcher_start) || return 1
+  viewer_start=$(fm_herdr_lab_viewer_recorded_value "$1" viewer_start) || return 1
+  current_start=$(fm_herdr_lab_process_start "$launcher_pid") || return 1
+  [ -n "$current_start" ] && [ "$current_start" = "$launcher_start" ] || return 1
+  current_start=$(fm_herdr_lab_process_start "$viewer_pid") || return 1
+  [ -n "$current_start" ] && [ "$current_start" = "$viewer_start" ] || return 1
+  parent_pid=$(fm_herdr_lab_process_parent "$viewer_pid") || return 1
+  [ "$parent_pid" = "$launcher_pid" ] || return 1
+  printf '%s %s' "$launcher_pid" "$viewer_pid"
+}
+
+fm_herdr_lab_viewer_owned_pid() { # <session> <launcher|viewer>
+  local pair
+  pair=$(fm_herdr_lab_viewer_owned_pair "$1") || return 1
+  case "$2" in
+    launcher) printf '%s' "${pair%% *}" ;;
+    viewer) printf '%s' "${pair#* }" ;;
+    *) return 1 ;;
+  esac
+}
+
+fm_herdr_lab_viewer_signal() { # <session> <launcher|viewer> <signal>
+  local pid
+  pid=$(fm_herdr_lab_viewer_owned_pid "$1" "$2") || return 0
+  kill "-$3" "$pid" 2>/dev/null || true
+}
+
+# True while this lab owns a viewer process that is still running.
+fm_herdr_lab_viewer_owned_alive() { # <session>
+  fm_herdr_lab_viewer_owned_pair "$1" >/dev/null
+}
+
+fm_herdr_lab_viewer_session_stopped_or_absent() { # <session>
+  local sessions running
+  sessions=$(fm_herdr_lab_session_list "$1" 2>/dev/null) || return 1
+  running=$(printf '%s' "$sessions" | jq -r --arg name "$1" \
+    '[.sessions[]? | select(.name == $name) | .running] | if length == 0 then "absent" elif length == 1 then .[0] else "ambiguous" end' \
+    2>/dev/null) || return 1
+  [ "$running" = false ] || [ "$running" = absent ]
+}
+
+fm_herdr_lab_viewer_start() { # <session>
+  local name=$1 record log launcher launcher_pid waited attempt reason pid interrupt_traps=0 timeout=$fm_herdr_lab_viewer_timeout_seconds
+  fm_herdr_lab_validate_name "$name" || return 1
+  command -v herdr >/dev/null 2>&1 || { fm_herdr_lab_error "herdr is required"; return 1; }
+  command -v jq >/dev/null 2>&1 || { fm_herdr_lab_error "jq is required"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { fm_herdr_lab_error "python3 is required for the lab viewer"; return 1; }
+
+  [ -f "$(fm_herdr_lab_tripwire_path "$name")" ] || {
+    fm_herdr_lab_error "missing fleet-state tripwire for '$name'; refusing to attach a viewer to a session this lab does not own"
+    return 1
+  }
+  fm_herdr_lab_refuse_if_default "$name" || return 1
+
+  record=$(fm_herdr_lab_viewer_record_path "$name")
+  if fm_herdr_lab_viewer_owned_alive "$name"; then
+    fm_herdr_lab_error "a lab viewer is already attached to '$name'; stop it before starting another"
+    return 1
+  fi
+  rm -f "$record"
+
+  launcher=$(fm_herdr_lab_viewer_launcher_path)
+  [ -f "$launcher" ] || { fm_herdr_lab_error "missing viewer launcher at $launcher"; return 1; }
+  log=$(fm_herdr_lab_viewer_log_path "$name")
+  mkdir -p "$(fm_herdr_lab_state_dir)" || return 1
+  launcher_pid=
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    interrupt_traps=1
+    trap 'trap - INT TERM; [ -z "${launcher_pid:-}" ] || fm_herdr_lab_cancel_viewer_launcher "$launcher_pid"; exit 130' INT
+    trap 'trap - INT TERM; [ -z "${launcher_pid:-}" ] || fm_herdr_lab_cancel_viewer_launcher "$launcher_pid"; exit 143' TERM
+  fi
+  nohup python3 "$launcher" "$name" "$record" >"$log" 2>&1 &
+  launcher_pid=$!
+
+  waited=0
+  attempt=$((timeout * 5))
+  while [ "$waited" -lt "$attempt" ]; do
+    reason=$(fm_herdr_lab_viewer_reason "$name") || reason=
+    if [ "$reason" = cleared ]; then
+      pid=$(fm_herdr_lab_viewer_owned_pid "$name" viewer) || pid=
+      if [ -n "$pid" ]; then
+        [ "$interrupt_traps" = 0 ] || trap - INT TERM
+        disown "$launcher_pid" 2>/dev/null || true
+        printf 'viewer attached to %s (pid %s)\n' "$name" "$pid"
+        return 0
+      fi
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  fm_herdr_lab_cancel_viewer_launcher "$launcher_pid"
+  [ "$interrupt_traps" = 0 ] || trap - INT TERM
+  fm_herdr_lab_error "lab viewer did not become the foreground client of '$name' within $timeout seconds (last reason: ${reason:-<unreadable>})"
+  [ ! -s "$log" ] || fm_herdr_lab_error "viewer log: $(tail -n 5 "$log" | tr '\n' ' ')"
+  fm_herdr_lab_viewer_stop "$name" >/dev/null 2>&1 || true
+  return 1
+}
+
+fm_herdr_lab_viewer_stop() { # <session>
+  local name=$1 record log role waited attempt reason timeout=$fm_herdr_lab_viewer_timeout_seconds
+  fm_herdr_lab_validate_name "$name" || return 1
+  record=$(fm_herdr_lab_viewer_record_path "$name")
+  log=$(fm_herdr_lab_viewer_log_path "$name")
+  # An absent record means this lab owns no viewer. Any client attached in that
+  # case belongs to someone else and must never be signalled from here.
+  [ -f "$record" ] || return 0
+
+  for role in viewer launcher; do
+    fm_herdr_lab_viewer_signal "$name" "$role" TERM
+  done
+  waited=0
+  while fm_herdr_lab_viewer_owned_alive "$name" && [ "$waited" -lt 50 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  for role in viewer launcher; do
+    fm_herdr_lab_viewer_signal "$name" "$role" KILL
+  done
+
+  waited=0
+  attempt=$((timeout * 5))
+  while [ "$waited" -lt "$attempt" ]; do
+    reason=$(fm_herdr_lab_viewer_reason "$name") || reason=
+    if [ "$reason" = no_foreground_client ] \
+      || { [ -z "$reason" ] && fm_herdr_lab_viewer_session_stopped_or_absent "$name"; }; then
+      rm -f "$record" "$log"
+      return 0
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  fm_herdr_lab_error "lab viewer for '$name' did not detach within $timeout seconds (last reason: ${reason:-<unreadable>})"
+  return 1
+}
+
+fm_herdr_lab_viewer() { # <start|stop> <session>
+  case "${1:-}" in
+    start) fm_herdr_lab_viewer_start "$2" ;;
+    stop) fm_herdr_lab_viewer_stop "$2" ;;
+    *)
+      fm_herdr_lab_error "viewer takes 'start' or 'stop'"
+      return 2
+      ;;
+  esac
+}
+
+fm_herdr_lab_cancel_viewer_launcher() { # <pid>
+  local pid=$1 attempt=0 max_attempts=$((fm_herdr_lab_viewer_launcher_grace_seconds * 10))
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && [ "$attempt" -lt "$max_attempts" ]; do
+      sleep 0.1
+      attempt=$((attempt + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
 fm_herdr_lab_cancel_provision() { # <pid>
   local pid=$1 attempt=0
   if kill -0 "$pid" 2>/dev/null; then
@@ -168,9 +472,23 @@ fm_herdr_lab_cancel_provision() { # <pid>
   wait "$pid" 2>/dev/null || true
 }
 
+fm_herdr_lab_server_log_cap=4096
+
+fm_herdr_lab_server_log_path() { # <session>
+  printf '%s/%s.server.log' "$(fm_herdr_lab_state_dir)" "$1"
+}
+
+fm_herdr_lab_server_log_tail() { # <log>
+  local log=$1
+  [ -s "$log" ] || return 0
+  fm_herdr_lab_error "server output (last 20 lines of $log):"
+  tail -n 20 "$log" | tail -c "$fm_herdr_lab_server_log_cap" | sed 's/^/fm-herdr-lab:   /' >&2
+}
+
 fm_herdr_lab_provision() { # <session>
-  local name=$1 sessions tripwire running attempt server_pid max_attempts timeout_seconds
+  local name=$1 sessions tripwire running attempt server_pid max_attempts timeout_seconds server_log
   fm_herdr_lab_validate_name "$name" || return 1
+  fm_herdr_lab_check_socket_path "$name" || return 1
   command -v herdr >/dev/null 2>&1 || { fm_herdr_lab_error "herdr is required"; return 1; }
   command -v jq >/dev/null 2>&1 || { fm_herdr_lab_error "jq is required"; return 1; }
 
@@ -195,7 +513,10 @@ fm_herdr_lab_provision() { # <session>
   else
     fm_herdr_lab_prepare "$name" || return 1
   fi
-  fm_herdr_lab_raw "$name" server >/dev/null 2>&1 &
+  server_log=$(fm_herdr_lab_server_log_path "$name")
+  mkdir -p "$(dirname "$server_log")"
+  : > "$server_log"
+  fm_herdr_lab_raw_exec "$name" server > >(exec >/dev/null 2>&1; head -c "$fm_herdr_lab_server_log_cap" > "$server_log"; cat) 2>&1 &
   server_pid=$!
   attempt=0
   max_attempts=300
@@ -209,25 +530,36 @@ fm_herdr_lab_provision() { # <session>
       }
       return 0
     fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+      wait "$server_pid" 2>/dev/null || true
+      sleep 0.2
+      running=$(fm_herdr_lab_cli "$name" status --json 2>/dev/null | jq -r '.server.running // false' 2>/dev/null) || running=false
+      [ "$running" = true ] && continue
+      fm_herdr_lab_error "lab server for '$name' exited before reporting running"
+      fm_herdr_lab_server_log_tail "$server_log"
+      return 1
+    fi
     sleep 0.2
     attempt=$((attempt + 1))
   done
   fm_herdr_lab_cancel_provision "$server_pid"
   fm_herdr_lab_error "lab session '$name' did not report running within $timeout_seconds seconds"
+  fm_herdr_lab_server_log_tail "$server_log"
   return 1
 }
 
 fm_herdr_lab_check_tripwire() { # <session>
-  local name=$1 tripwire before after
+  local name=$1 tripwire before after fleet
   tripwire=$(fm_herdr_lab_tripwire_path "$name")
   [ -f "$tripwire" ] || {
     fm_herdr_lab_error "missing fleet-state tripwire for '$name'; refusing unverified teardown"
     return 1
   }
   before=$(cat "$tripwire")
+  fleet=$(fm_herdr_lab_fleet_session) || return 1
   after=$(fm_herdr_lab_fleet_state "$name") || return 1
   [ "$before" = "$after" ] || {
-    fm_herdr_lab_error "FLEET-STATE TRIPWIRE FAILED: default session changed during lab work"
+    fm_herdr_lab_error "FLEET-STATE TRIPWIRE FAILED: $fleet session changed during lab work"
     fm_herdr_lab_error "before: $before"
     fm_herdr_lab_error "after:  $after"
     return 1
@@ -259,6 +591,10 @@ fm_herdr_lab_teardown() { # <session>
   tripwire=$(fm_herdr_lab_tripwire_path "$name")
   [ -f "$tripwire" ] || {
     fm_herdr_lab_error "missing fleet-state tripwire for '$name'; refusing destructive calls"
+    return 1
+  }
+  fm_herdr_lab_viewer_stop "$name" || {
+    fm_herdr_lab_error "refusing teardown of '$name' while this lab's viewer is still attached"
     return 1
   }
   sessions=$(fm_herdr_lab_session_list "$name" 2>/dev/null) || {
@@ -295,11 +631,14 @@ fm_herdr_lab_name() { # <label>
   label=${label:0:16}
   label=${label%-}
   [ -n "$label" ] || label=lab
-  printf 'fm-lab-%s-%s-%s\n' "$label" "$$" "$RANDOM"
+  local name
+  name=$(printf 'fm-lab-%s-%s-%s' "$label" "$$" "$RANDOM")
+  fm_herdr_lab_check_socket_path "$name" || return 1
+  printf '%s\n' "$name"
 }
 
 fm_herdr_lab_usage() {
-  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 fm_herdr_lab_main() {
@@ -321,6 +660,10 @@ fm_herdr_lab_main() {
       [ "$#" -ge 3 ] || { fm_herdr_lab_usage >&2; return 2; }
       shift
       fm_herdr_lab_cli "$@"
+      ;;
+    viewer)
+      [ "$#" -eq 3 ] || { fm_herdr_lab_usage >&2; return 2; }
+      fm_herdr_lab_viewer "$2" "$3"
       ;;
     stop)
       [ "$#" -eq 2 ] || { fm_herdr_lab_usage >&2; return 2; }
